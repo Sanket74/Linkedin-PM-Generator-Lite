@@ -1,0 +1,442 @@
+Idea Selection Layer
+Build Spec for Antigravity — LinkedIn Content Engine Step 3
+Sanket Kumar Katore  |  v1.0  |  April 2026
+
+Purpose: This spec covers Step 3 of the LinkedIn Content Engine — Weekly Idea Selection. It takes three data sources (Google Doc idea list, scraper JSON, analytics) and outputs 3 ranked post angles every Monday. Hand this to Antigravity as a self-contained build document.
+
+1. What This Layer Does
+The idea selection layer runs every Monday. It reads three input sources, normalises them into a consistent format, passes them through an intersection filter, and outputs 3 ranked post angles for the week.
+
+Input
+Source
+Format
+How it enters
+Idea list
+Google Doc (user's doc)
+Unstructured text
+Google Doc API — auto-read
+Trends
+Scraper API output
+JSON array of posts
+Piped directly from scraper
+Analytics theme
+Monthly roadmap / manual
+Plain text
+Manual input field (fallback until roadmap layer is built)
+Experience
+3 weekly questions
+Unstructured text
+User types answers into the tool
+
+Fallback rule: The roadmap layer (Step 1) is not yet built. Until it is, the tool shows a manual theme input field where the user types this week's theme. When the roadmap layer is complete, this field is auto-populated from its output.
+
+2. Data Sources and Integration
+2.1 Google Doc — Idea List
+What it contains
+A running Google Doc where Sanket logs: personal observations from work, questions colleagues or followers have asked him, and things he believed previously that he now thinks differently about. This is the highest-signal input — all ideas here are grounded in lived experience.
+Integration method
+	•	Use Google Docs API (read-only scope: https://www.googleapis.com/auth/documents.readonly)
+	•	Authenticate via OAuth 2.0 — user connects their Google account on first use
+	•	Read the full document text on each Monday run
+	•	Extract individual idea entries — each entry is separated by a blank line or dash
+API call
+GET https://docs.googleapis.com/v1/documents/{documentId}
+Authorization: Bearer {oauth_token}
+
+Output after reading
+Extract raw text from the document and pass it as-is to the normalisation step. Do not parse structure — the LLM handles extraction.
+Dependency: Antigravity needs to set up Google OAuth 2.0 and store the document ID. Sanket provides the doc ID on first setup. Refresh token should be stored securely — do not require re-auth every week.
+
+2.2 Scraper — Trends Input
+JSON structure (confirmed)
+{
+  "url": "https://www.linkedin.com/posts/...",
+  "id": "1234567890",
+  "authorName": "John Doe",
+  "author": { "name": "John Doe", "headline": "Senior PM" },
+  "authorHeadline": "Senior Product Manager",
+  "text": "Full post body text...",
+  "likesCount": 45,
+  "commentsCount": 12,
+  "engagement": { "totalReactions": 45, "totalComments": 12 },
+  "hashtags": ["#productmanagement", "#tech"],
+  "createdAt": "2024-04-19T08:00:00Z"
+}
+
+Missing field: followerCount is not in the current scraper output. Request Antigravity to add author follower count. Until available, use raw engagement score as the filter metric instead of engagement rate.
+Engagement score formula (until followerCount is available)
+engagement_score = likesCount + (3 * commentsCount)
+Engagement rate formula (once followerCount is added)
+engagement_rate = (likesCount + 3 * commentsCount) / followerCount * 100
+threshold: only include posts where engagement_rate > 1%
+
+2.3 Analytics — Theme Input
+Until the roadmap layer is built, this is a manual text field in the UI. The user types the week's theme before running idea selection.
+Example values: Career transition | AI and careers | PM clarity | Early career decisions | Resource drop
+Future state: When Step 1 (roadmap layer) is built, this field is auto-populated. The roadmap outputs a JSON object with weekly themes. Idea selection reads week_number and pulls the matching theme automatically.
+
+3. Normalisation Step
+Before the intersection filter runs, each input is converted into a consistent structured format. This is a required pre-processing step — without it the LLM cannot reliably compare inputs from three different sources.
+Run three separate LLM calls, one per source. Each call outputs normalised records in the same schema.
+3.1 Normalise Idea List
+Input
+Raw text from Google Doc.
+LLM prompt
+Extract individual ideas from the text below.
+For each idea output one line in this exact format:
+[observation] | [tension] | [anchor]
+
+observation = what happened or was noticed (one sentence)
+tension     = the uncomfortable truth or contradiction inside it
+anchor      = the specific detail: role, company, year, or number
+             If no anchor exists write: NEEDS ANCHOR
+
+Rules:
+- One line per idea
+- Do not invent details not present in the text
+- If an idea has no clear tension, write: TENSION UNCLEAR
+- Output the lines only. No preamble. No numbering.
+
+[PASTE GOOGLE DOC TEXT]
+Output example
+Colleague fears leaving comfort zone | comfort feels like
+competence but is stagnation | 3 years data eng Mastercard
+
+PM does not need authority to influence | engineers confuse
+assertiveness with authority | NEEDS ANCHOR
+
+Interview felt good but failed | interviewer scores skill
+signals not story quality | mentee + own experience 2023
+
+3.2 Normalise Scraper Output
+Input
+Raw JSON array from scraper.
+Pre-filter (run in code before LLM call)
+Apply these filters in the backend before sending to LLM — do not let the LLM filter:
+	•	engagement_score = likesCount + (3 * commentsCount) — keep only posts where score > 50
+	•	authorHeadline must contain one of: Product Manager, PM, Product Lead, Head of Product
+	•	hashtags must contain at least one of: #productmanagement #pm #productmanager #careerswitch #aspiring
+	•	Remove duplicate topics — if 5 posts cover the same subject keep only the top scorer
+	•	Limit to top 20 posts after filtering — do not send all 100 to the LLM
+LLM prompt
+For each post below extract the core topic and the angle taken.
+Output one line per post in this exact format:
+[topic] | [engagement_score] | [angle_taken] | [gap]
+
+topic         = 2-4 word subject of the post
+engagement_score = likesCount + (3 * commentsCount)
+angle_taken   = the specific perspective this creator used
+gap           = what angle on this topic has NOT been covered
+               Think from the perspective of someone who
+               transitioned from engineering to PM.
+               If no gap exists write: NO GAP
+
+Output lines only. No preamble.
+
+[PASTE FILTERED JSON ARRAY]
+Output example
+PM interview prep | 87 | frameworks and structure |
+composure and behaviour before the answer
+
+Comfort zone career risk | 134 | generic stay hungry advice |
+specific role exit from technical background
+
+AI replacing jobs | 201 | fear-based warning | NO GAP
+
+3.3 Normalise Experience Input
+Input
+User answers to 3 questions typed directly into the tool UI.
+The 3 questions shown in the UI
+Question
+Field name
+Purpose
+What is one thing that happened at work this week that surprised me?
+experience_event
+Uncovers raw tension
+What is a question someone asked me that I did not have a clean answer for?
+experience_question
+Proof of audience demand
+What is something I believed 2 years ago that I now think differently about?
+experience_shift
+Contrarian angle source
+
+Normalisation — no LLM needed
+Combine the three answers into a single normalised record directly in code:
+observation = experience_event (as typed)
+tension     = experience_question (as typed)
+anchor      = extract from experience_shift or mark NEEDS ANCHOR
+This is a direct field mapping — no LLM call required for experience normalisation.
+
+4. Intersection Filter
+Once all three inputs are normalised, a single LLM call runs the intersection filter. This is the core of the idea selection layer.
+4.1 What the filter does
+It cross-references all three normalised inputs and asks one question: does this experience topic match a theme that works for my audience AND appear in trends with an angle I have not taken yet?
+
+Check
+Source used
+Pass condition
+Fail condition
+Experience check
+Idea list + experience input
+Has clear observation, tension, and anchor
+NEEDS ANCHOR or TENSION UNCLEAR — rank lower
+Analytics check
+Analytics theme input
+Topic maps to this week's theme from roadmap
+Topic off-theme — still include but rank lower
+Trend check
+Normalised scraper output
+Gap exists that Sanket's experience can fill
+NO GAP — deprioritise trend signal, use experience only
+4.2 Intersection filter prompt
+You are a content strategist for Sanket Kumar Katore.
+Senior PM at Mastercard. Journey: Mech Eng to Data Eng to PM.
+Audience: aspiring PMs, engineers, early-career 0-8 years.
+Content rule: lived experience only. No theory. No hype.
+
+THIS WEEK'S THEME: [ANALYTICS THEME INPUT]
+
+INPUT 1 — IDEA LIST (normalised):
+[observation] | [tension] | [anchor]
+... one line per idea
+
+INPUT 2 — EXPERIENCE THIS WEEK (normalised):
+[observation] | [tension] | [anchor]
+
+INPUT 3 — TRENDS (normalised):
+[topic] | [engagement_score] | [angle_taken] | [gap]
+... one line per trend
+
+TASK:
+Output exactly 3 ranked post angles.
+
+For each angle output:
+RANK: [1/2/3]
+HOOK: [opening line of the post — one sentence, no question]
+FORMAT: [narrative / framework / contrarian / myth / lesson]
+ANCHOR: [specific detail to include: role, company, year, number]
+THEME MATCH: [yes / partial / no]
+TREND GAP: [gap this fills / none]
+CONFIDENCE: [high / medium / low]
+WHY: [one sentence rationale]
+
+RANKING RULES (apply in order):
+1. Has anchor — ideas marked NEEDS ANCHOR rank last
+2. Matches this week's theme
+3. Fills a trend gap competitors have not covered
+4. Serves aspiring PM audience directly
+
+If experience input has no match in idea list — include it
+as a standalone angle. Fresh observations outrank stale ideas.
+
+Output the 3 angles only. No preamble. No extra commentary.
+4.3 Output example
+RANK: 1
+HOOK: Three years in, I knew every pipeline at Mastercard.
+      That was exactly when I knew something was wrong.
+FORMAT: narrative
+ANCHOR: Data engineering, Mastercard, 3 years
+THEME MATCH: yes
+TREND GAP: Comfort zone posts are generic. None from a
+           specific technical role exit.
+CONFIDENCE: high
+WHY: Lived experience + strong anchor + fills trend gap
+     on a high-performing theme.
+
+RANK: 2
+HOOK: My mentee walked out of her interview certain she
+      had cracked it. I had felt the same way before.
+FORMAT: narrative
+ANCHOR: Mentee story + own failed interview, 2023
+THEME MATCH: yes
+TREND GAP: Interview posts cover frameworks. Behavioural
+           skill signal angle uncovered.
+CONFIDENCE: high
+WHY: Two-layer personal story — mentee + self — strong
+     emotional arc for aspiring PM audience.
+
+RANK: 3
+HOOK: PMs do not influence by having the loudest opinion.
+      They influence by asking the question nobody asked.
+FORMAT: contrarian
+ANCHOR: NEEDS ANCHOR — user must add specific moment
+THEME MATCH: partial
+TREND GAP: PM influence posts focus on frameworks.
+           Question-led influence angle missing.
+CONFIDENCE: medium
+WHY: Strong insight but missing personal anchor.
+     Do not draft until anchor is added.
+
+5. UI Specification
+The tool is a single-page weekly workflow. Runs on Monday. Three sections visible in sequence.
+5.1 Screen layout
+Section
+What the user sees
+Input required
+Header
+This week's theme — text field with placeholder 'e.g. Career transition'
+User types or auto-filled from roadmap
+Experience block
+3 question fields — one per question
+User types answers before running
+Run button
+Generate angles button
+Triggers full pipeline
+Output block
+3 ranked angle cards
+User clicks one to select
+Selected angle
+Feeds into draft generation (Step 6)
+Carries HOOK + FORMAT + ANCHOR forward
+5.2 Angle card design
+Each of the 3 output angles displays as a card with:
+	•	Rank badge (1 / 2 / 3)
+	•	Hook text — large, readable
+	•	Format tag — colour coded (narrative / framework / contrarian / myth / lesson)
+	•	Confidence indicator — green / amber / red
+	•	Anchor field — shown in amber if NEEDS ANCHOR
+	•	Select button — clicking passes this angle to the draft engine
+
+NEEDS ANCHOR warning: If an angle has NEEDS ANCHOR, the Select button is disabled. The user must type the missing anchor into an input field before the button activates. This enforces the quality rule: no anchor, no draft.
+5.3 Error states
+Error
+Cause
+UI message
+Google Doc unreadable
+Auth expired or wrong doc ID
+Reconnect your Google account in Settings
+Scraper returns empty
+No posts match filter criteria
+No trend data this week — running on idea list and experience only
+All 3 angles need anchor
+Idea list entries are all vague
+Add specific details to your idea list before selecting an angle
+LLM call fails
+API timeout or rate limit
+Retrying... (auto-retry once, then show manual refresh button)
+
+6. Technical Flow
+6.1 Sequence of operations
+Step
+Operation
+Type
+Notes
+1
+Read Google Doc via API
+API call
+Auth: OAuth 2.0. Scope: documents.readonly
+2
+Fetch scraper JSON
+API call or file read
+Depends on how scraper output is delivered
+3
+Pre-filter scraper JSON
+Backend logic
+engagement_score > 50, headline filter, dedup, top 20
+4
+Normalise idea list
+LLM call 1
+Prompt 3.1 — outputs observation/tension/anchor lines
+5
+Normalise scraper output
+LLM call 2
+Prompt 3.2 — outputs topic/score/angle/gap lines
+6
+Normalise experience input
+Backend logic
+Direct field mapping — no LLM needed
+7
+Run intersection filter
+LLM call 3
+Prompt 4.2 — outputs 3 ranked angles
+8
+Render angle cards in UI
+Frontend
+Display 3 cards with rank, hook, format, confidence
+9
+User selects one angle
+User action
+Selected angle passed to draft engine (Step 6)
+6.2 LLM calls summary
+Call
+Purpose
+Model
+Max tokens
+Temperature
+Call 1 — normalise ideas
+Extract structured records from Google Doc
+Gemini (free tier)
+500
+0.2
+Call 2 — normalise trends
+Extract topic/gap from scraper posts
+Gemini (free tier)
+800
+0.2
+Call 3 — intersection filter
+Rank and output 3 angles
+Gemini (free tier)
+1000
+0.3
+
+Temperature note: Low temperature (0.2) for normalisation calls — we want consistent structured output. Slightly higher (0.3) for intersection filter to allow creative angle generation. Do not go above 0.4 — output becomes unpredictable.
+6.3 Data flow diagram
+Google Doc API
+     |
+     v
+LLM Call 1 (normalise) --> idea_records[]
+                                    \
+Scraper JSON                         \
+     |                                v
+Pre-filter (backend)         LLM Call 3
+     |                       (intersection filter)
+     v                                |
+LLM Call 2 (normalise) --> trend_records[]    |
+                                             v
+Experience input (UI) ---------> 3 ranked angles
+(direct field map)                           |
+                                             v
+                                   User selects one
+                                             |
+                                             v
+                                   Draft engine (Step 6)
+
+7. Open Questions for Antigravity
+Question
+Impact
+Decision needed from
+Can scraper add followerCount to JSON output?
+High — enables engagement rate filter instead of raw score
+Sanket + scraper owner
+How is scraper output delivered — API endpoint, file upload, or webhook?
+High — determines Step 2 integration method
+Antigravity
+Where is the tool hosted — web app, mobile, or desktop?
+Medium — affects UI layout spec
+Antigravity
+Should idea list entries be deleted after use or kept permanently?
+Low — affects Google Doc read logic
+Sanket
+Single user or multi-user build?
+Low — affects auth architecture
+Antigravity
+
+8. Connections to Other Layers
+Layer
+Direction
+What passes between them
+Step 1 — Roadmap (not yet built)
+Roadmap feeds into idea selection
+Weekly theme auto-populates the theme input field
+Step 6 — Draft engine (built)
+Idea selection feeds into draft engine
+Selected angle: HOOK + FORMAT + ANCHOR passed forward
+Step 7 — Eval layer (built)
+Eval feeds back into idea selection
+Low-scoring posts signal which angle types to deprioritise in future runs
+Eval log (built)
+Idea selection reads eval log
+After 20 posts, eval patterns inform ranking weights in the intersection filter prompt
+
+Version: 1.0  |  Layer: Step 3 of 8  |  Status: Ready to build
+Companion documents: LinkedIn Content Engine Spec v1.0 | Session Summary April 2026
